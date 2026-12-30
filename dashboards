@@ -17,3 +17,17 @@ from(bucket: "energie")
 În panoul din dreapta, la Standard options → Unit, selectează Energy → kilowatt-hour (kWh).
 
 Dacă în prima zi afișată din Grafana apare o valoare incompletă (pentru că intervalul de 30 de zile a început la mijlocul zilei), folosește range(start: -31d) sau selectează în Grafana o fereastră aliniată pe zile întregi.
+
+
+
+
+import "timezone"
+option location = timezone.location(name: "Europe/Bucharest")
+
+from(bucket: "energie")
+  |> range(start: -24h)
+  |> filter(fn: (r) => r["_measurement"] == "janitza_measurements")
+  |> filter(fn: (r) => r["_field"] == "ep_consumed")
+  |> aggregateWindow(every: 1h, fn: spread, createEmpty: false)
+  |> map(fn: (r) => ({r with _value: r._value / 1000.0}))
+  |> yield(name: "consum_orar_kWh")
