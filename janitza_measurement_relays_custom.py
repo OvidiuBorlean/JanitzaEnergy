@@ -1,0 +1,269 @@
+import struct
+import time
+from datetime import datetime, timezone
+from pymodbus.client import ModbusTcpClient
+from influxdb_client import InfluxDBClient, Point, WritePrecision
+from influxdb_client.client.write_api import SYNCHRONOUS
+
+# ================= CONFIGURARE MODBUS =================
+MODBUS_HOST = "192.168.1.50"    # IP-ul analizorului Janitza UMG 604-PRO
+MODBUS_PORT = 502               # Portul standard Modbus TCP
+UNIT_ID = 1                     # Adresa slave Modbus (implicit 1)
+DEVICE_TAG = "UMG604_TABLOU_1"  # Tag pentru identificarea analizorului în InfluxDB
+
+INTERVAL_SECONDS = 15           # Intervalul de citire (ex: 15 secunde sau 900 pentru 15 min)
+HARMONIC_ORDERS = 40            # Numărul de armonici citite (H1 .. H40)
+
+# Adrese Modbus pentru ieșirile digitale / relee (verifică în manualul UMG 604-PRO)
+RELAY_1_COIL_ADDR = 1000        # Adresă placeholder pentru Releul 1 (Digital Output 1)
+RELAY_2_COIL_ADDR = 1001        # Adresă placeholder pentru Releul 2 (Digital Output 2)
+
+# ================= CONFIGURARE INFLUXDB v2 ============
+INFLUX_URL = "http://localhost:8086"
+INFLUX_TOKEN = "TOKEN_UL_TAU_INFLUXDB"   # Generat din UI -> Load Data -> API Tokens
+INFLUX_ORG = "organizatia_ta"
+INFLUX_BUCKET = "energie"
+# ======================================================
+
+# Harta registrelor Modbus scalare (IEEE 754 Float, 32-bit / 2 registre, Big Endian)
+REGISTERS = {
+    # Tensiuni de fază (L-N) [V]
+    "u_l1_n": 19000,
+    "u_l2_n": 19002,
+    "u_l3_n": 19004,
+    # Tensiuni de linie (L-L) [V]
+    "u_l1_l2": 19006,
+    "u_l2_l3": 19008,
+    "u_l3_l1": 19010,
+    # Curenți [A]
+    "i_l1": 19012,
+    "i_l2": 19014,
+    "i_l3": 19016,
+    "i_sum": 19018,
+    # Putere Activă [W]
+    "p_l1": 19020,
+    "p_l2": 19022,
+    "p_l3": 19024,
+    "p_total": 19026,
+    # Putere Aparentă [VA]
+    "s_l1": 19028,
+    "s_l2": 19030,
+    "s_l3": 19032,
+    "s_total": 19034,
+    # Putere Reactivă [var]
+    "q_l1": 19036,
+    "q_l2": 19038,
+    "q_l3": 19040,
+    "q_total": 19042,
+    # Factor de putere (cos phi / lambda)
+    "pf_l1": 19044,
+    "pf_l2": 19046,
+    "pf_l3": 19048,
+    # Frecvență [Hz]
+    "frequency": 19050,
+    # Energie Activă [Wh]
+    "ep_total": 19068,
+    "ep_consumed": 19076,
+    "ep_delivered": 19084,
+    # Energie Reactivă [varh]
+    "eq_total": 19092,
+    # THD Tensiune [%]
+    "thd_u_l1": 19110,
+    "thd_u_l2": 19112,
+    "thd_u_l3": 19114,
+    # THD Curent [%]
+    "thd_i_l1": 19116,
+    "thd_i_l2": 19118,
+    "thd_i_l3": 19120,
+}
+
+# Blocuri de armonici: eticheta din tag-ul `phase` -> adresa de start
+HARMONIC_BLOCKS = {
+    "U_L1": 19200,  # Tensiune L1, ordin 1..40 [V]
+    "U_L2": 19280,  # Tensiune L2, ordin 1..40 [V]
+    "U_L3": 19360,  # Tensiune L3, ordin 1..40 [V]
+    "I_L1": 19440,  # Curent L1, ordin 1..40 [A]
+    "I_L2": 19520,  # Curent L2, ordin 1..40 [A]
+    "I_L3": 19600,  # Curent L3, ordin 1..40 [A]
+}
+
+
+# ================= FUNCȚIE CUSTOM (OPȚIONALĂ) =========
+def read_custom_sensor():
+    """
+    Citește o valoare externă opțională (ex: sondă temperatură, contor extern).
+    Implicit returnează 0.0 (float).
+    """
+    return 0.0
+
+
+# ================= FUNCȚII CONTROL RELEE ==============
+def set_relay_1(client, state: bool, unit_id=UNIT_ID):
+    """
+    Activează (state=True) sau dezactivează (state=False) Releul 1 de pe Janitza.
+    (Nu este apelată momentan în bucla principală.)
+    """
+    try:
+        result = client.write_coil(address=RELAY_1_COIL_ADDR, value=bool(state), slave=unit_id)
+        if result.isError():
+            print(f"[EROARE RELEU 1] Nu s-a putut seta starea {state} la adresa {RELAY_1_COIL_ADDR}")
+            return False
+        print(f"[RELEU 1] Setat la {'ON' if state else 'OFF'}")
+        return True
+    except Exception as e:
+        print(f"[EXCEPȚIE RELEU 1] {e}")
+        return False
+
+
+def set_relay_2(client, state: bool, unit_id=UNIT_ID):
+    """
+    Activează (state=True) sau dezactivează (state=False) Releul 2 de pe Janitza.
+    (Nu este apelată momentan în bucla principală.)
+    """
+    try:
+        result = client.write_coil(address=RELAY_2_COIL_ADDR, value=bool(state), slave=unit_id)
+        if result.isError():
+            print(f"[EROARE RELEU 2] Nu s-a putut seta starea {state} la adresa {RELAY_2_COIL_ADDR}")
+            return False
+        print(f"[RELEU 2] Setat la {'ON' if state else 'OFF'}")
+        return True
+    except Exception as e:
+        print(f"[EXCEPȚIE RELEU 2] {e}")
+        return False
+
+
+# ================= FUNCȚII MODBUS & INFLUXDB ==========
+def registers_to_float(regs):
+    """Convertește 2 registre 16-bit (Big Endian) în număr real (Float32)."""
+    raw_bytes = struct.pack(">HH", regs[0], regs[1])
+    return float(round(struct.unpack(">f", raw_bytes)[0], 4))
+
+
+def read_harmonic_block(client, start_address, count_harmonics=HARMONIC_ORDERS, unit_id=UNIT_ID):
+    """Citește un bloc consecutiv de armonici Float32 (2 registre/armonică)."""
+    total_regs = count_harmonics * 2
+    result = client.read_holding_registers(
+        address=start_address, count=total_regs, slave=unit_id
+    )
+    if result.isError():
+        return None
+
+    values = []
+    regs = result.registers
+    for order in range(1, count_harmonics + 1):
+        idx = (order - 1) * 2
+        raw_bytes = struct.pack(">HH", regs[idx], regs[idx + 1])
+        values.append(float(round(struct.unpack(">f", raw_bytes)[0], 4)))
+    return values
+
+
+def read_janitza_data(client):
+    """Citește valorile scalare, valoarea custom și blocurile de armonici."""
+    scalars = {}
+    harmonics = {}
+
+    for name, address in REGISTERS.items():
+        try:
+            result = client.read_holding_registers(
+                address=address, count=2, slave=UNIT_ID
+            )
+            if not result.isError():
+                scalars[name] = registers_to_float(result.registers)
+            else:
+                print(f"[EROARE] Nu s-a putut citi {name} (adresa {address})")
+        except Exception as e:
+            print(f"[EXCEPȚIE] {name} ({address}): {e}")
+
+    # Adăugăm valoarea custom ca ultim câmp (în InfluxDB)
+    scalars["custom"] = float(read_custom_sensor())
+
+    for phase, start_addr in HARMONIC_BLOCKS.items():
+        try:
+            block = read_harmonic_block(client, start_addr)
+            if block is not None:
+                harmonics[phase] = block
+            else:
+                print(f"[EROARE] Nu s-a putut citi blocul de armonici {phase} (start {start_addr})")
+        except Exception as e:
+            print(f"[EXCEPȚIE] Armonici {phase} ({start_addr}): {e}")
+
+    return scalars, harmonics
+
+
+def build_influx_points(ts_utc, scalars, harmonics):
+    """Construiește lista de puncte InfluxDB (Line Protocol) pentru batch write."""
+    points = []
+
+    # 1. Punctul pentru măsurătorile scalare (include câmpul `custom` la final)
+    if scalars:
+        p_scalar = (
+            Point("janitza_measurements")
+            .tag("device", DEVICE_TAG)
+            .time(ts_utc, WritePrecision.MS)
+        )
+        for field_name, val in scalars.items():
+            p_scalar.field(field_name, val)
+        points.append(p_scalar)
+
+    # 2. Câte un punct per fază pentru armonici, cu tag `phase`
+    for phase, values_list in harmonics.items():
+        p_harm = (
+            Point("janitza_harmonics")
+            .tag("device", DEVICE_TAG)
+            .tag("phase", phase)
+            .time(ts_utc, WritePrecision.MS)
+        )
+        for order, val in enumerate(values_list, start=1):
+            p_harm.field(f"H{order}", val)
+        points.append(p_harm)
+
+    return points
+
+
+def main():
+    print(f"Logger InfluxDB v2 pornit. Interval: {INTERVAL_SECONDS}s.")
+    print(f"Modbus: {MODBUS_HOST}:{MODBUS_PORT} -> InfluxDB: {INFLUX_URL} (bucket: {INFLUX_BUCKET})\n")
+
+    modbus_client = ModbusTcpClient(host=MODBUS_HOST, port=MODBUS_PORT, timeout=5)
+    influx_client = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
+    write_api = influx_client.write_api(write_options=SYNCHRONOUS)
+
+    try:
+        while True:
+            start_time = time.time()
+            ts_utc = datetime.now(timezone.utc)
+
+            if modbus_client.connect():
+                scalars, harmonics = read_janitza_data(modbus_client)
+                modbus_client.close()
+
+                points = build_influx_points(ts_utc, scalars, harmonics)
+                if points:
+                    try:
+                        write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=points)
+                        print(
+                            f"[{ts_utc.isoformat()}] Trimis cu succes în InfluxDB "
+                            f"({len(points)} puncte | U1={scalars.get('u_l1_n')} V | "
+                            f"P_tot={scalars.get('p_total')} W | custom={scalars.get('custom')})."
+                        )
+                    except Exception as e:
+                        print(f"[{ts_utc.isoformat()}] [EROARE INFLUXDB] {e}")
+            else:
+                print(
+                    f"[{ts_utc.isoformat()}] [EROARE] Nu s-a putut conecta la "
+                    f"Modbus {MODBUS_HOST}:{MODBUS_PORT}"
+                )
+
+            elapsed = time.time() - start_time
+            sleep_time = max(0, INTERVAL_SECONDS - elapsed)
+            time.sleep(sleep_time)
+
+    except KeyboardInterrupt:
+        print("\nOprire manuală de la tastatură.")
+    finally:
+        modbus_client.close()
+        influx_client.close()
+
+
+if __name__ == "__main__":
+    main()
