@@ -31,3 +31,79 @@ from(bucket: "energie")
   |> aggregateWindow(every: 1h, fn: spread, createEmpty: false)
   |> map(fn: (r) => ({r with _value: r._value / 1000.0}))
   |> yield(name: "consum_orar_kWh")
+
+
+
+
+
+
+  Pentru a afișa spectrul complet al armonicilor (H1 .. H40) sub formă de Bar Chart în Grafana, trebuie să extragi din InfluxDB ultima valoare citită (last()) pentru fiecare câmp (H1..H40), să o sortezi corect în ordinea numerică a armonicilor și să transformi formatul datelor astfel încât axa X să afișeze etichetele H1, H2, ..., H40.
+
+1. Creează panoul și selectează vizualizarea
+În dashboard-ul tău Grafana, apasă Add → Visualization.
+
+În panoul din dreapta, la tipul de vizualizare (Visualization), selectează Bar chart.
+
+La Data source, alege sursa ta InfluxDB (configurată pe Flux).
+
+Verificare: Vizualizarea selectată în dreapta sus este Bar chart, iar editorul de jos acceptă cod Flux.
+
+2. Introdu interogarea Flux
+Lipește următoarea interogare în editorul de query din Grafana. Aceasta ia ultimele valori pentru faza I_L1 (o poți schimba în U_L1, I_L2 etc. sau lega de o variabilă de dashboard ${phase}):
+
+Code snippet
+from(bucket: "energie")
+  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+  |> filter(fn: (r) => r["_measurement"] == "janitza_harmonics")
+  |> filter(fn: (r) => r["phase"] == "I_L1")
+  |> last()
+  |> keep(columns: ["_field", "_value"])
+  |> map(fn: (r) => ({
+      r with
+      order: int(v: strings.trimPrefix(v: r._field, prefix: "H"))
+  }))
+  |> sort(columns: ["order"])
+  |> drop(columns: ["order"])
+(Dacă primești o eroare legată de strings.trimPrefix, adaugă import "strings" pe prima linie a interogării.)
+
+Verificare: Apasă butonul Refresh / comută în modul Table view (sus, deasupra graficului). Trebuie să vezi exact 2 coloane: _field (H1, H2, ..., H40 în ordine numerică exactă, nu alfabetică H1, H10, H11...) și _value.
+
+3. Configurează axele și afișajul în panoul din dreapta
+Revino din Table view la Bar chart.
+
+La Bar chart options:
+
+X Axis: alege _field.
+
+Orientation: Vertical.
+
+Show values: Never (sau Auto, dacă vrei să vezi cifrele deasupra barelor pe un ecran mare).
+
+La Standard options → Unit:
+
+Selectează Amps (A) dacă afișezi I_L1..I_L3, sau Volts (V) pentru U_L1..U_L3.
+
+(Opțional) Dacă vrei să ascunzi H1 (fundamentală) ca să vezi clar armonicile mici (H2..H40), care altfel par microscopice pe lângă cei 230 V / 100%, adaugă în interogarea Flux linia:
+
+Code snippet
+|> filter(fn: (r) => r["_field"] != "H1")
+imediat după filter(... phase ...).
+
+Verificare: Pe ecran apar 39 sau 40 de bare verticale ordonate de la stânga la dreapta (H1 → H40).
+
+4. (Opțional) Adaugă un meniu dropdown pentru schimbarea fazei
+Ca să poți comuta rapid între U_L1, U_L2, U_L3, I_L1, I_L2, I_L3 fără să faci 6 panouri separate:
+
+Mergi la Dashboard settings (iconița rotiță) → Variables → Add variable.
+
+Setează:
+
+Name: phase
+
+Type: Custom
+
+Values separated by comma: U_L1,U_L2,U_L3,I_L1,I_L2,I_L3
+
+În interogarea Flux din panou, înlocuiește "I_L1" cu "${phase}".
+
+Verificare: În partea de sus a dashboard-ului apare un selector phase; schimbarea valorii actualizează instant barele graficului.
